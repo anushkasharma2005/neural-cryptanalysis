@@ -1,0 +1,12 @@
+plain_path: "data/plain.txt"
+cipher_path: "data/cipher_00.txt"
+batch_size: 64
+embed_dim: 128
+hidden_size: 256
+num_layers: 2
+dropout: 0.2
+lr: 0.003
+epochs: 5
+
+
+max_lines: 2000

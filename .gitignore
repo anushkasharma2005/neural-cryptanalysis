@@ -17,3 +17,7 @@ wandb/
 
 # Environment variables
 .env
+
+for_colab/
+outputs/
+
