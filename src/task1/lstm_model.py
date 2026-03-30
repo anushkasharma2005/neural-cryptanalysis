@@ -3,11 +3,13 @@ LSTM Encoder-Decoder built from scratch using PyTorch.
 No nn.LSTM or nn.RNN modules are used.
 """
 
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Tuple
-import random
+from typing import Optional, Tuple, List
+from tqdm import tqdm
+import Levenshtein
 
 # ── LSTM Cell ────────────────────────────────────────────────────────────────
 
@@ -94,7 +96,8 @@ class LSTMEncoder(nn.Module):
 
     def forward(self, src: torch.Tensor):
         x = self.dropout(self.embed(src))
-        states = []
+        # states = []
+        states: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for layer in self.layers:
             x, (h, c) = layer(x)
             states.append((h, c))
@@ -121,44 +124,60 @@ class LSTMDecoder(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.layers = nn.ModuleList()
         in_size = embed_dim
-        for _ in range(num_layers):
-            self.layers.append(LSTMCell(in_size, hidden_size))
-            in_size = hidden_size
-        self.fc_out = nn.Linear(hidden_size, vocab_size)
+
+        first_layer_input = embed_dim + hidden_size
+        
+        for i in range(num_layers):
+            # self.layers.append(LSTMCell(in_size, hidden_size))
+            # in_size = hidden_size
+
+            layer_input_size = first_layer_input if i == 0 else hidden_size
+            self.layers.append(LSTMCell(layer_input_size, hidden_size))
+
+        
+        # self.fc_out = nn.Linear(hidden_size * 2 + embed_dim, vocab_size)
+        self.fc_out = nn.Linear(hidden_size * 2 + embed_dim, vocab_size)
         self.hidden_size = hidden_size
         self.num_layers = num_layers
 
         ## adding for attention
         self.attention = Attention(hidden_size)
-        self.fc_combined = nn.Linear(hidden_size * 2, hidden_size)
+        # self.fc_combined = nn.Linear(hidden_size * 2, hidden_size)
 
 
 
     def forward_step(
         self,
-        token: torch.Tensor,                             # (batch,)
-        states: Tuple[torch.Tensor, torch.Tensor],        # (h, c): (batch, hidden)
-        encoder_outputs: torch.Tensor                     # (batch, seq_len, hidden)
-    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        
+        token: torch.Tensor,    # (batch,)
+        hidden: List[Tuple[torch.Tensor, torch.Tensor]],   # (batch, hidden)
+        encoder_outputs: torch.Tensor,   # (batch, seq_len, hidden)
+        src_mask
+    ) -> Tuple[torch.Tensor,List[Tuple[torch.Tensor, torch.Tensor]]]:
 
-        x = self.dropout(self.embed(token))
 
-        new_states = []
+        emb = self.dropout(self.embed(token))           # (batch, embed)
+
+        # --- Apply Attention ---
+        # Compute attention context using the TOP hidden state as the query
+        context, _ = self.attention(hidden[-1][0], encoder_outputs, encoder_outputs, src_mask)
+
+        # Concatenate embedding + context and feed into the first RNN layer
+        x = torch.cat([emb, context], dim=-1) # (batch, embed + hidden)
+
+        new_hidden: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for i, layer in enumerate(self.layers):
-            h, c = layer(x, states[i])
-            new_states.append((h, c))
-            x = h  # The hidden state is the input to the next layer
-        
-        ## adding for attention
-        context, _ = self.attention(h, encoder_outputs, encoder_outputs)
-        combined = torch.cat([h, context], dim=-1)
-        combined = self.fc_combined(combined)
+            h_new, c_new = layer(x, hidden[i])   # unpack the tuple
+            new_hidden.append((h_new, c_new))
+            x = h_new                             # pass only h to next layer
 
 
-        # logits = self.fc_out(x)   --- before attention
-        logits = self.fc_out(combined)
-        return logits, new_states
+        # Output projection: hidden state + context + original embedding
+        top_hidden = new_hidden[-1][0]
+
+        # logits = self.fc_out(x)
+        logits = self.fc_out(torch.cat([top_hidden, context, emb], dim=-1))
+        return logits, new_hidden
+
 
 
 # ── Seq2Seq LSTM ──────────────────────────────────────────────────────────────
@@ -186,7 +205,7 @@ class LSTMSeq2Seq(nn.Module):
         self.sos_idx = sos_idx
         self.eos_idx = eos_idx
         self.tgt_vocab_size = tgt_vocab_size
-
+        self.pad_idx = pad_idx
 
 
 
@@ -196,35 +215,61 @@ class LSTMSeq2Seq(nn.Module):
         tgt_len = tgt.size(1)
 
         encoder_outputs , state = self.encoder(src)
+        src_mask = (src != self.pad_idx)   # or use pad_idx if you stored it
 
-        token = torch.full((batch_size,), self.sos_idx, dtype=torch.long, device=src.device)
+        
+        # Initialize previous context as zeros for the first step
+        # prev_context = torch.zeros(batch_size, self.encoder.hidden_size, device=src.device)
+
+
+        # token = torch.full((batch_size,), self.sos_idx, dtype=torch.long, device=src.device)
+        token = tgt[:, 0]   # SOS for every sample in batch
         logits_all = []
 
-        for t in range(tgt_len):
-            logit, state = self.decoder.forward_step(token, state, encoder_outputs)
+        for t in range(1,tgt_len):
+            logit, state= self.decoder.forward_step(token, state, encoder_outputs, src_mask)
             logits_all.append(logit.unsqueeze(1))
             # use_teacher = torch.rand(1).item() < teacher_forcing_ratio
-            use_teacher = random.random() < teacher_forcing_ratio
+            use_teacher = torch.rand(1).item()< teacher_forcing_ratio
+            
+            
             token = tgt[:, t] if use_teacher else logit.argmax(dim=-1)
-
+            
         return torch.cat(logits_all, dim=1)
 
 
 
-    @torch.no_grad()
+    # @torch.no_grad()
+    @torch.jit.export
     def decode_greedy(
-        self, src: torch.Tensor, max_len: int = 200
+        self, src: torch.Tensor, max_len: int = 300
     ) -> torch.Tensor:
+        """Greedy decoding; returns token ids (batch, max_len)."""
+
         batch_size = src.size(0)
-        encoder_outputs , state = self.encoder(src)
+        encoder_outputs, hidden = self.encoder(src)
+        src_mask = (src != self.pad_idx) 
+        
         token = torch.full((batch_size,), self.sos_idx, dtype=torch.long, device=src.device)
         outputs = []
-        for _ in range(max_len):
-            logit, state = self.decoder.forward_step(token, state, encoder_outputs)
-            token = logit.argmax(dim=-1)
-            outputs.append(token.unsqueeze(1))
-        return torch.cat(outputs, dim=1)
 
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=src.device)  # ADD THIS
+
+
+                                 
+        for _ in range(max_len):
+            logit, hidden = self.decoder.forward_step(token, hidden, encoder_outputs,src_mask)
+            
+            token = logit.argmax(dim=-1)
+            token = token.masked_fill(finished, self.eos_idx)  # keep finished seqs at EOS
+            outputs.append(token.unsqueeze(1))
+
+            finished = finished | (token == self.eos_idx)      # mark newly finished
+
+            if finished.all():                                  # early exit
+                break
+
+        return torch.cat(outputs, dim=1)
 
 
 
@@ -232,23 +277,37 @@ class Attention(nn.Module):
     def __init__(self, hidden_size: int):
         super().__init__()
         self.scale = 1.0 / (hidden_size ** 0.5)
+        self.W_q = nn.Linear(hidden_size, hidden_size)
+        self.W_k = nn.Linear(hidden_size, hidden_size)
+        self.W_v = nn.Linear(hidden_size, hidden_size)
 
-    def forward(self, query, keys, values):
+    def forward(self, query, keys, values, mask):
         """
         query: (batch, hidden)              ← decoder hidden
         keys:  (batch, seq_len, hidden)    ← encoder outputs
         values: same as keys
         """
-
         # (batch, 1, hidden)
-        query = query.unsqueeze(1)
+        # query = query.unsqueeze(1)
+        q = self.W_q(query).unsqueeze(1)
+        k = self.W_k(keys)
+        v = self.W_v(values)
+
 
         # (batch, 1, seq_len)
-        scores = torch.bmm(query, keys.transpose(1, 2)) * self.scale
+        # scores = torch.bmm(query, keys.transpose(1, 2)) * self.scale
+        scores = torch.bmm(q, k.transpose(1, 2)) * self.scale
+        # weights = torch.softmax(scores, dim=-1)
 
+        
+        # # (batch, 1, hidden)
+        # context = torch.bmm(weights, values)
+        # return context.squeeze(1), weights
+
+        mask = mask.unsqueeze(1)  # (batch, 1, seq_len)
+        scores = scores.masked_fill(~mask, -1e9)
+        
         weights = torch.softmax(scores, dim=-1)
-
-        # (batch, 1, hidden)
-        context = torch.bmm(weights, values)
-
+        
+        context = torch.bmm(weights, v)
         return context.squeeze(1), weights
