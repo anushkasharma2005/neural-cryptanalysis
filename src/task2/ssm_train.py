@@ -14,6 +14,8 @@ import os
 import pickle
 import time
 import yaml
+import tqdm 
+import wandb
 
 import torch
 
@@ -80,6 +82,8 @@ def train(cfg: dict) -> None:
     device = get_device()
     print(f"[device] {device}")
 
+    wandb.init(project="inlp-assignment3",name="ssm-task2_colab", entity="inlp-assignment3", config=cfg)
+
     lines, vocab = get_vocab_and_lines(cfg)
     train_loader, val_loader = build_nwp_loaders(
         lines, vocab,
@@ -114,6 +118,8 @@ def train(cfg: dict) -> None:
         val_metrics = nwp_perplexity(model, val_loader, device, vocab.pad_idx)
         scheduler.step()
 
+        wandb.log({"epoch": epoch, "train_loss": train_loss, "val_loss": val_metrics['avg_nll'],"val_perplexity": val_metrics['perplexity'], "learning_rate": optimizer.param_groups[0]['lr']})
+        
         print(
             f"[epoch {epoch:>3}/{tcfg['epochs']}]"
             f"  train_nll={train_loss:.4f}"
@@ -134,6 +140,7 @@ def train(cfg: dict) -> None:
                 print(f"  ↳ early stopping at epoch {epoch}")
                 break
 
+    wandb.finish()
     print(f"\n[train] done  best_val_ppl={compute_perplexity(best_loss):.2f}")
 
 

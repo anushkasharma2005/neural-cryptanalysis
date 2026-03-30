@@ -55,7 +55,12 @@ class DiagonalSSMLayer(nn.Module):
         # ZOH discretisation
         A_bar = torch.exp(A * dt)                         # (d_model, d_state)
         # B̄ ≈ dt * 1  (simplified; a full ZOH would use (A_bar-1)/A)
-        B_bar = dt.expand_as(A_bar)                       # (d_model, d_state)
+        B_bar = (A_bar - 1.0) / (A + 1e-8) * dt                      # (d_model, d_state)
+
+        # Get C weights: reshape C_proj.weight to (d_model, d_model, d_state)
+        # Use diagonal slice: (d_model, d_state)
+        C = self.C_proj.weight.view(self.d_model, self.d_model, self.d_state)
+        C_diag = C[torch.arange(self.d_model), torch.arange(self.d_model), :]  # (d_model, d_state)
 
         # Build kernel by accumulating A_bar^ℓ
         # kernel[ℓ, d] = sum_n  C_{d,n} * A_bar[d,n]^ℓ * B_bar[d,n]
@@ -66,7 +71,7 @@ class DiagonalSSMLayer(nn.Module):
         # C is the C_proj weight reshaped: (d_model, d_model, d_state) — we take diagonal
         # For simplicity use sum-over-state approximation: k[ℓ,d] = Σ_n power[d,n]*B_bar[d,n]
         for _ in range(L):
-            k_l = (power * B_bar).sum(-1)                 # (d_model,)
+            k_l = (C_diag * power * B_bar).sum(-1)                 # (d_model,)
             kernel.append(k_l)
             power = power * A_bar
         return torch.stack(kernel, dim=0)                 # (L, d_model)

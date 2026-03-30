@@ -6,21 +6,21 @@
 data:
   corpus_path: data/plain.txt
   vocab_path:  checkpoints/task2/ssm_vocab.pkl
-  seq_len:     64
+  seq_len:     128
   train_split: 0.80
-  min_freq:    2           # words appearing < 2 times → <UNK>
+  min_freq:    4         
 
 model:
   d_model:    256
   d_state:    32
-  num_layers: 4
+  num_layers: 6
   ff_mult:    4
   dropout:    0.2
 
 training:
   epochs:          30
-  batch_size:      64
-  lr:              1.0e-3
+  batch_size:      128
+  lr:              3e-4
   clip:            1.0
   patience:        7        # early stopping patience
   checkpoint_path: checkpoints/task2/ssm_best.pt
